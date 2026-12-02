@@ -791,7 +791,7 @@ function makeTop(g, x, z, power, side, angle, skill, passive) {
   return { g, side, x, z, vx, vz, th: 0, w: w0, w0,
            state: 'spin', y: 0, tilt: 0, prec: 0, fall: 0,
            skill: sk, cdUntil: SKILLS[sk].after || 1, uses: SKILLS[sk].uses || Infinity, guard: 0, dash: 0, hyper: 0,
-           steer: 0, boost: 0, boostAdd: 0, passive: pv, massK: pv === 'heavy' ? 1.3 : 1, revived: false, gutsUsed: false, evt: null };
+           steer: 0, boost: 0, boostAdd: 0, grow: 0, sz: 1, passive: pv, massK: pv === 'heavy' ? 1.3 : 1, revived: false, gutsUsed: false, evt: null };
 }
 
 // 場外に落ちる（パッシブ「リスポーン」は1回だけ、落ちる前と同じ回転のまま中央付近に戻る）
@@ -885,6 +885,10 @@ function stepTop(t, dt) {
   if (t.guard > 0) t.guard -= dt;
   if (t.dash > 0) t.dash -= dt;
   if (t.steer > 0) t.steer -= dt;
+  if (t.grow > 0) t.grow -= dt;
+  // 「サイズアップ」：大きさは急に変えず、0.25秒ほどかけて伸び縮みする
+  const szTo = t.grow > 0 ? SIZE_UP : 1;
+  if (t.sz !== szTo) t.sz = szTo > t.sz ? Math.min(szTo, t.sz + dt * 2) : Math.max(szTo, t.sz - dt * 2);
   if (t.boost > 0) {
     t.boost -= dt;
     // スピンブーストが切れたら、上乗せした分の半分だけ回転を戻す（ただし半分より下にはしない）
@@ -913,7 +917,7 @@ function stepTop(t, dt) {
   t.x += t.vx * dt; t.z += t.vz * dt;
 
   // 壁とポケット
-  const reach = t.g.maxR * .75;
+  const reach = t.g.maxR * .75 * t.sz;
   if (FIELD.segs) wallPoly(t, hyper, reach); else wallCircle(t, hyper, reach);
   // 加速帯：乗っている間、矢印の向きに加速する
   if (FIELD.pads && t.state === 'spin') for (const p of FIELD.pads) {
@@ -954,16 +958,16 @@ function collide(a, b) {
   if (a.state !== 'spin' || b.state !== 'spin') return;
   let dx = a.x - b.x, dz = a.z - b.z;
   const d = Math.hypot(dx, dz);
-  if (d > a.g.maxR + b.g.maxR) return;
+  if (d > a.g.maxR * a.sz + b.g.maxR * b.sz) return;
   let sx = 0, sz = 0, cnt = 0;
   const probe = (p, q) => {
     const cp = Math.cos(p.th), sp = Math.sin(p.th), cq = Math.cos(q.th), sq = Math.sin(q.th);
-    const pts = p.g.pts;
+    const pts = p.g.pts, ps = p.sz, qs = 1 / q.sz;   // サイズアップ中は形をそのまま拡大して判定する
     for (let i = 0; i < pts.length; i += 2) {
-      const lx = pts[i], lz = pts[i + 1];
+      const lx = pts[i] * ps, lz = pts[i + 1] * ps;
       const wx = p.x + lx * cp + lz * sp, wz = p.z - lx * sp + lz * cp;
       const rx = wx - q.x, rz = wz - q.z;
-      if (insideMask(q.g, rx * cq - rz * sq, rx * sq + rz * cq)) { sx += wx; sz += wz; cnt++; }
+      if (insideMask(q.g, (rx * cq - rz * sq) * qs, (rx * sq + rz * cq) * qs)) { sx += wx; sz += wz; cnt++; }
     }
   };
   probe(a, b); probe(b, a);
@@ -971,8 +975,9 @@ function collide(a, b) {
   const cx = sx / cnt, cz = sz / cnt;
   let nx = d > 1e-5 ? dx / d : 1, nz = d > 1e-5 ? dz / d : 0;
   // 「踏ん張り」中は重さが100（MASS_100）になる。回転の粘りも同じ割合で増える
-  const ka = kOf(a), kb = kOf(b);
-  const ma = a.g.mass * ka, mb = b.g.mass * kb, Ia = a.g.inertia * ka, Ib = b.g.inertia * kb;
+  // 「サイズアップ」中は重さが sizeK 倍。回転の粘り（慣性モーメント）は、半径が伸びた分（sz の2乗）もさらに掛かる
+  const ka = kOf(a) * sizeK(a), kb = kOf(b) * sizeK(b);
+  const ma = a.g.mass * ka, mb = b.g.mass * kb, Ia = a.g.inertia * ka * a.sz * a.sz, Ib = b.g.inertia * kb * b.sz * b.sz;
   // めり込みを少しずつ解消
   const corr = Math.min(cnt * .0025, .06);
   a.x += nx * corr * mb / (ma + mb); a.z += nz * corr * mb / (ma + mb);
@@ -1010,14 +1015,12 @@ function collide(a, b) {
   // ハイパー無敵中は、ぶつかっても自分の回転は減らない
   if (a.hyper > 0) a.w = Math.max(a.w, wa0);
   if (b.hyper > 0) b.w = Math.max(b.w, wb0);
-  // ダッシュ中はぶつかって減る回転が半分、踏ん張り中は7割になる
-  if (a.guard > 0 && !(a.dash > 0) && a.w < wa0) a.w = wa0 - (wa0 - a.w) * .7;
-  if (b.guard > 0 && !(b.dash > 0) && b.w < wb0) b.w = wb0 - (wb0 - b.w) * .7;
-  if (a.dash > 0 && a.w < wa0) a.w = wa0 - (wa0 - a.w) * .5;
-  if (b.dash > 0 && b.w < wb0) b.w = wb0 - (wb0 - b.w) * .5;
+  // ダッシュ中も踏ん張り中も、ぶつかって減る回転が7割になる
+  if ((a.guard > 0 || a.dash > 0) && a.w < wa0) a.w = wa0 - (wa0 - a.w) * .7;
+  if ((b.guard > 0 || b.dash > 0) && b.w < wb0) b.w = wb0 - (wb0 - b.w) * .7;
   // パッシブ「ハンター」：自分よりスタミナが少ない相手に当てると、相手の回転の減りが1.5倍
-  if (da > hitPower(b) && a.w < wa0) a.w = wa0 - (wa0 - a.w) * 1.5;
-  if (db > hitPower(a) && b.w < wb0) b.w = wb0 - (wb0 - b.w) * 1.5;
+  if (hunterOn(b, a) && a.w < wa0) a.w = wa0 - (wa0 - a.w) * 1.5;
+  if (hunterOn(a, b) && b.w < wb0) b.w = wb0 - (wb0 - b.w) * 1.5;
   // パッシブ「吸収回転」：ぶつかるたびに回転を最大の8%取り戻す（押し合い中に連続で回復しないよう0.3秒に1回まで）
   for (const t of [a, b]) if (t.passive === 'drain' && j * BOOST > .4 && !(SIM.t - (t.drainAt ?? -9) < .3)) { t.drainAt = SIM.t; t.w = Math.min(t.w0 * (t.boostAdd ? 1.8 : 1), t.w + t.w0 * .08); }
   // 倒した判定のため、お互いに「最後にぶつかった相手」と時刻を覚えておく
@@ -1102,12 +1105,13 @@ const reasonCode = text => text === '場外' ? 'out' : text === 'スピンアウ
 // ───────── アビリティ（アクティブ） ─────────
 // 対戦前に1つ選んで装備し、対戦中に使う。cd はクールダウン（秒）、uses は1試合で使える回数
 const SKILLS = {
-  dash:   { name: 'ダッシュ',     desc: 'いちばん近い相手に突進し、1.5秒間ぶつかる力が2倍・受ける衝撃が6割5分になり、ぶつかって減る回転も半分になる', cd: 4 },
+  dash:   { name: 'ダッシュ',     desc: 'いちばん近い相手に突進し、1.5秒間ぶつかる力が2倍・受ける衝撃が8割になり、ぶつかって減る回転も3割少なくなる', cd: 5 },
   guard:  { name: '踏ん張り',     desc: '5秒間、重さが100（最大）になり弾かれにくく、ぶつかって減る回転も3割少なくなる', cd: 10 },
   shock:  { name: '衝撃波',       desc: '近くの相手をまとめて大きく吹き飛ばし、回転も1割2分奪う', cd: 6 },
   charge: { name: '回転チャージ', desc: '回転を最大の32%ぶん取り戻す',             uses: 2 },
   center: { name: '中央復帰',     desc: 'スタジアムの中央へ向きを変えて場外を防ぎ、そのあと1.5秒間踏ん張る', uses: 4 },
   boost:  { name: 'スピンブースト', desc: '5秒間、回転の速さを2倍近くまで上げる。切れると上乗せ分の半分だけ戻る', cd: 10 },
+  grow:   { name: 'サイズアップ', desc: '5秒間、コマが1.4倍の大きさになる。当たり判定が広がり、重さも2倍になって弾かれにくい', cd: 11 },
   steer:  { name: '操縦',         desc: '6秒間、スタジアムをタップ（クリック）した場所へ向きを変えられ、受ける衝撃も8割になる', cd: 11 },
   hyper:  { name: 'ハイパー無敵', desc: '発動すると試合終了まで、重さ・攻撃・安定が最大になり、ぶつかっても回転が減らず、場外にもならない（回転は自然に減っていく）', uses: 1, after: 8 },
 };
@@ -1115,7 +1119,7 @@ const SKILL_IDS = Object.keys(SKILLS);
 // 効果が続くスキルの残り時間（秒）。効果のないスキルは0
 // ハイパー無敵は時間切れがないので、発動中は 99（＝試合終了まで）として扱う
 const EFFECT_FOREVER = 99;
-const effectLeft = t => ({ dash: t.dash, guard: t.guard, boost: t.boost, steer: t.steer, hyper: t.hyper > 0 ? EFFECT_FOREVER : 0 }[t.skill] || 0);
+const effectLeft = t => ({ dash: t.dash, guard: t.guard, grow: t.grow, boost: t.boost, steer: t.steer, hyper: t.hyper > 0 ? EFFECT_FOREVER : 0 }[t.skill] || 0);
 
 // ───────── パッシブアビリティ ─────────
 // 対戦前に1つ選ぶ。ボタンは不要で、条件がそろうと自動で働く
@@ -1126,7 +1130,7 @@ const PASSIVES = {
   guts:    { name: '根性',       desc: '場外以外で倒れるとき、1回だけスタミナ1割で踏みとどまる' },
   heavy:   { name: '重装',       desc: '重さが1.3倍になるかわりに、最初の回転が1割少なく、減りも少し速い' },
   rubber:  { name: 'ゴム壁',     desc: '壁に当たっても回転を失わず、強く跳ね返り、回転を少し取り戻す。ポケットに入っても落ちにくい' },
-  hunter:  { name: 'ハンター',   desc: '自分よりスタミナが少ない相手には、弾く力1.4倍・回転を削る量1.5倍。倒すたびにスタミナを3割回復する（最後にぶつかった人が倒したことになる。8秒以内）' },
+  hunter:  { name: 'ハンター',   desc: '自分よりスタミナが少ない相手には、弾く力1.4倍（ダッシュなどで弾く力が2倍のときは重ならない）・回転を削る量1.5倍。倒すたびにスタミナを3割回復する（最後にぶつかった人が倒したことになる。8秒以内）' },
   comeback:{ name: '逆境',       desc: 'スタミナが5割を切ると、ぶつけた相手を2倍強く弾き、受ける衝撃は3分の2、回転の減りも7割になる' },
 };
 const PASSIVE_IDS = Object.keys(PASSIVES);
@@ -1135,16 +1139,21 @@ const stamina = t => clamp01((t.w - OMEGA_MIN) / (t.w0 - OMEGA_MIN));
 // ぶつけた相手を何倍強く弾くか（ダッシュ・ハイパー無敵・逆境）
 const lowComeback = t => t.passive === 'comeback' && stamina(t) < .5;
 const hitPower = t => (t.dash > 0 || t.hyper > 0 || lowComeback(t)) ? 2 : 1;
-// 受ける衝撃の倍率（ダッシュ中は6割5分、操縦中は8割、逆境で弱っているときは3分の2）
+// 受ける衝撃の倍率（ダッシュ中は8割、操縦中は8割、逆境で弱っているときは3分の2）
 // パッシブ「ハンター」：自分よりスタミナが少ない相手を1.4倍強く弾く（追い込み）
-const hunterK = (att, tgt) => att.passive === 'hunter' && stamina(tgt) < stamina(att) ? 1.4 : 1;
-const takeK = t => (t.dash > 0 ? .65 : t.steer > 0 ? .8 : 1) * (lowComeback(t) ? .67 : 1);
+// ダッシュ・ハイパー無敵・逆境で弾く力がすでに2倍になっているときは、1.4倍は重ならない（回転を削る1.5倍は重なる）
+const hunterOn = (att, tgt) => att.passive === 'hunter' && stamina(tgt) < stamina(att);
+const hunterK = (att, tgt) => hunterOn(att, tgt) && hitPower(att) === 1 ? 1.4 : 1;
+const takeK = t => (t.dash > 0 ? .8 : t.steer > 0 ? .8 : 1) * (lowComeback(t) ? .67 : 1);
 // after：試合開始から何秒たてば使えるか（指定がなければ1秒後から）
 const skillLimit = id => (SKILLS[id].cd ? `クールダウン${SKILLS[id].cd}秒` : `1試合${SKILLS[id].uses}回まで`) + (SKILLS[id].after ? `・開始${SKILLS[id].after}秒後から` : '');
 // 「踏ん張り」中の重さの倍率。もともと重さ100以上なら変わらない
 const guardK = t => (t.guard > 0 || t.hyper > 0) ? Math.max(1, MASS_100 / t.g.mass) : 1;
 // 重さの倍率（パッシブ「重装」と、踏ん張り・ハイパー無敵の大きいほう）
 const kOf = t => Math.max(t.massK || 1, guardK(t) > 1 ? MASS_100 / t.g.mass : 1);
+// 「サイズアップ」の大きさと、重さの倍率（大きくなりかけ・戻りかけの途中は、その分だけ）
+const SIZE_UP = 1.4, SIZE_MASS = 2;
+const sizeK = t => 1 + (SIZE_MASS - 1) * clamp01((t.sz - 1) / (SIZE_UP - 1));
 const skillReady = (B, t) => !B.over && t.state === 'spin' && B.t >= t.cdUntil && t.uses > 0;
 
 function useSkill(B, i) {
@@ -1166,11 +1175,12 @@ function useSkill(B, i) {
     case 'hyper': t.hyper = 1; break;   // 時間切れなし（試合終了まで続く）
     case 'boost': t.boost = 5; t.boostAdd = t.w0 * 1; t.w += t.boostAdd; break;
     case 'steer': t.steer = 6; break;
+    case 'grow': t.grow = 5; break;
     case 'shock':
       for (const o of others) {
         const d = dist(o);
         if (d > 4.5 || d < 1e-4) continue;
-        const k = (13 * (1 - d / 4.5) + 6) / kOf(o);
+        const k = (13 * (1 - d / 4.5) + 6) / (kOf(o) * sizeK(o));
         o.vx += (o.x - t.x) / d * k; o.vz += (o.z - t.z) / d * k;
         o.w *= o.guard > 0 ? .96 : .88;
       }
@@ -1218,6 +1228,7 @@ function cpuSkillAI(B, i) {
     hyper: near < 2.5 || ratio(t) < .45,
     boost: near < 3,
     steer: near < 6,
+    grow: near < 5,
     guard: near < 2.3,
     shock: near < 2.6,
     charge: ratio(t) < .4,
@@ -1516,6 +1527,8 @@ function placeMesh(m, t) {
   // 中央柱のステージで柱の上にいる（待機中の見本のコマ）ときは、柱の上に載せる
   m.root.position.set(t.x, height(Math.min(r, FIELD.Rout || FIELD.R)) + t.y + (r < FIELD.pillar ? .6 : 0), t.z);
   m.spin.rotation.y = t.th;
+  const sz = t.sz || 1;
+  if (m.root.scale.x !== sz) m.root.scale.set(sz, sz, sz);
   const sr = clamp01(t.w / t.w0);
   t.prec += (2 + 6 * (1 - sr)) / 60;
   let tilt = .03 + .3 * Math.pow(1 - sr, 2) + t.g.ecc * .5;
@@ -2533,7 +2546,7 @@ function hostTick(byPeer) {
 }
 
 const packTop = (t, B) => [t.x, t.z, t.th % (Math.PI * 2), t.w, t.y, t.state === 'spin' ? 0 : t.state === 'down' ? 1 : 2, t.fall, t.w0,
-  Math.max(0, t.cdUntil - B.t), Math.min(99, t.uses), t.guard > 0 ? 1 : 0, t.reason === '退出' ? 1 : 0, Math.max(0, effectLeft(t))]
+  Math.max(0, t.cdUntil - B.t), Math.min(99, t.uses), t.guard > 0 ? 1 : 0, t.reason === '退出' ? 1 : 0, Math.max(0, effectLeft(t)), t.sz]
   .map(v => Math.round(v * 1000) / 1000);
 
 // ホスト：毎秒約30回、盤面の状態を送る
@@ -2570,7 +2583,7 @@ function guestTick(hp) {
   if (hp.phase === 'lobby' && m === ON.m && S.mode === 'launch') { backToSetup(); onMsg('ほかの参加者が退出したため、試合を取りやめました。'); }
   if (hp.phase === 'battle' && m === ON.m && S.mode === 'launch' && ON.myShot) {
     S.battle = { remote: true, t: 0, over: false, tops: S.players.map(p => ({ g: p.g, x: 0, z: 0, tx: 0, tz: 0, y: 0, th: 0, w: 40, w0: 40,
-      state: 'spin', prec: 0, fall: 0, cdLeft: SKILLS[p.skill].after || 1, uses: SKILLS[p.skill].uses || 99, guard: 0, reason: '' })) };
+      state: 'spin', prec: 0, fall: 0, sz: 1, cdLeft: SKILLS[p.skill].after || 1, uses: SKILLS[p.skill].uses || 99, guard: 0, reason: '' })) };
     startBattleMeshes();
   }
   const s = hp.s;
@@ -2592,6 +2605,7 @@ function applySnap(s) {
     t.cdLeft = num(a[8], 0, 99, 0); t.uses = num(a[9], 0, 99, 0); t.guard = a[10] ? 1 : 0;
     t.reason = a[11] ? '退出' : '';
     t.effLeft = num(a[12], 0, EFFECT_FOREVER, 0);
+    t.sz = num(a[13], 1, SIZE_UP, 1);
   });
   B.got = true;
   B.t = num(s.t, 0, 600, B.t);
